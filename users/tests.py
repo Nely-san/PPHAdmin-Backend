@@ -2843,4 +2843,78 @@ class PermissionsMigrationPhase7Tests(TestCase):
         self.assertTrue(has_page_permission(admin, 'payroll:cache_guard', 'view'))
 
 
+class PrASecurityHardeningTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.role_admin = Role.objects.get(code='ADMIN')
+        self.emp_role, _ = Role.objects.get_or_create(code='PR_A_EMP', defaults={'name': 'PR A Emp'})
+
+    def test_password_reset_does_not_leak_token_or_uid(self):
+        from django.test import override_settings
+        import io
+        from contextlib import redirect_stdout
+
+        User.objects.create_user(
+            username='pr_a_reset_user',
+            email='pr_a_reset@example.com',
+            password='Password123!',
+            role=self.role_admin,
+            is_active=True,
+        )
+
+        buf_debug = io.StringIO()
+        with override_settings(DEBUG=True):
+            with redirect_stdout(buf_debug):
+                res = self.client.post(
+                    '/api/auth/password-reset/request/',
+                    {'email': 'pr_a_reset@example.com'},
+                    format='json',
+                )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(set(res.data.keys()), {'message'})
+        self.assertIn('[DEV Password Reset URL]:', buf_debug.getvalue())
+
+        buf_prod = io.StringIO()
+        with override_settings(DEBUG=False):
+            with redirect_stdout(buf_prod):
+                res_prod = self.client.post(
+                    '/api/auth/password-reset/request/',
+                    {'username': 'pr_a_reset_user'},
+                    format='json',
+                )
+        self.assertEqual(res_prod.status_code, status.HTTP_200_OK)
+        self.assertEqual(set(res_prod.data.keys()), {'message'})
+        self.assertNotIn('[DEV Password Reset URL]:', buf_prod.getvalue())
+
+    def test_attendance_reset_requires_admin_or_archive_vault_delete(self):
+        regular_user = User.objects.create_user(
+            username='pr_a_regular',
+            password='Password123!',
+            role=self.emp_role,
+            is_active=True,
+        )
+        self.client.force_authenticate(user=regular_user)
+        res_denied = self.client.post('/api/attendance/reset/')
+        self.assertEqual(res_denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Grant archive-vault:delete -> allowed
+        UserPagePermission.objects.create(
+            user=regular_user, page_key='archive-vault', can_view=True, can_delete=True
+        )
+        res_perm = self.client.post('/api/attendance/reset/')
+        self.assertEqual(res_perm.status_code, status.HTTP_200_OK)
+
+        # ADMIN role -> allowed
+        admin_user = User.objects.create_user(
+            username='pr_a_admin',
+            password='Password123!',
+            role=self.role_admin,
+            is_active=True,
+        )
+        self.client.force_authenticate(user=admin_user)
+        res_admin = self.client.post('/api/attendance/reset/')
+        self.assertEqual(res_admin.status_code, status.HTTP_200_OK)
+
+
+
 

@@ -55,7 +55,7 @@ ROLE_ORDER_MAP = {
 }
 
 
-from users.permissions import user_has_module_permission  # noqa: F401
+from users.permissions import user_has_module_permission, has_page_permission  # noqa: F401
 
 
 class HasUserManagementViewPermission(permissions.BasePermission):
@@ -683,12 +683,8 @@ class PasswordResetRequestView(APIView):
             except Exception as e:
                 print(f"[Password Reset Email Notice]: {e}")
 
-            return Response({
-                'message': generic_message,
-                'uid': uid,
-                'token': token,
-                'reset_url': reset_url
-            }, status=status.HTTP_200_OK)
+            if settings.DEBUG:
+                print(f"[DEV Password Reset URL]: {reset_url}")
 
         return Response({'message': generic_message}, status=status.HTTP_200_OK)
 
@@ -1157,8 +1153,26 @@ def notification_preferences_view(request):
     return Response(NotificationPreferenceSerializer(pref).data)
 
 
+class HasAttendanceResetPermission(permissions.BasePermission):
+    """
+    Allows SUPER_ADMIN, is_superuser, ADMIN role, or users with 'archive-vault:delete'.
+    """
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if not user.is_active or getattr(user, 'is_archived', False):
+            return False
+        if getattr(user, 'is_superuser', False):
+            return True
+        role_code = user.role.code if user.role else None
+        if role_code in ('SUPER_ADMIN', 'ADMIN'):
+            return True
+        return has_page_permission(user, 'archive-vault', 'delete')
+
+
 @api_view(['POST'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAuthenticated, HasAttendanceResetPermission])
 def attendance_reset_view(request):
     """
     Resets biometric attendance logs and cleans out imported temporary accounts.

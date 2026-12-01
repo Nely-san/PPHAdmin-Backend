@@ -136,7 +136,8 @@ class SystemParameterViewSet(viewsets.ModelViewSet):
     """
     queryset = SystemParameter.objects.filter(is_archived=False)
     serializer_class = SystemParameterSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'system-settings'
     pagination_class = None
 
     def _apply_bulk_updates(self, data):
