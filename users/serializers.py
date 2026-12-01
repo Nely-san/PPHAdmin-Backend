@@ -1,4 +1,5 @@
 import logging
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
@@ -144,9 +145,14 @@ class PersonProfileSelfServiceSerializer(serializers.ModelSerializer):
                         person_profile=instance,
                         **reference_data,
                     )
-                    reference.full_clean(
-                        exclude=['id', 'created_at', 'updated_at', 'archived_at', 'archived_by']
-                    )
+                    try:
+                        reference.full_clean(
+                            exclude=['id', 'created_at', 'updated_at', 'archived_at', 'archived_by']
+                        )
+                    except DjangoValidationError as exc:
+                        raise serializers.ValidationError(
+                            exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+                        )
                     reference.save()
                     submitted_ids.add(reference.id)
 
@@ -293,9 +299,14 @@ class PersonProfileAdminWriteSerializer(serializers.ModelSerializer):
                         person_profile=instance,
                         **reference_data,
                     )
-                    reference.full_clean(
-                        exclude=['id', 'created_at', 'updated_at', 'archived_at', 'archived_by']
-                    )
+                    try:
+                        reference.full_clean(
+                            exclude=['id', 'created_at', 'updated_at', 'archived_at', 'archived_by']
+                        )
+                    except DjangoValidationError as exc:
+                        raise serializers.ValidationError(
+                            exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+                        )
                     reference.save()
                     submitted_ids.add(reference.id)
 
