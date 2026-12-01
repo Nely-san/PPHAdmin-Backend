@@ -1,9 +1,13 @@
+import logging
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import date
 from django.db import transaction
 from users.models import Person
 from biometrics_attendance.models import AttendanceRecord
+from leaves_ob.models import OvertimeApplication
 from payroll.models import PayrollRecord, PayrollItem, SalaryRateAdjustment
+
+logger = logging.getLogger(__name__)
 
 def round_curr(val):
     if not isinstance(val, Decimal):
@@ -76,7 +80,8 @@ def calculate_person_cutoff_payroll(
     include_tardiness=True,
     include_sss=True,
     include_philhealth=True,
-    include_pagibig=True
+    include_pagibig=True,
+    include_tax: bool = True
 ):
     """
     Calculates gross pay, deductions (tardiness, SSS, PhilHealth, Pag-IBIG), and net pay
@@ -89,16 +94,30 @@ def calculate_person_cutoff_payroll(
         is_archived=False
     )
 
+    approved_ot_dates = set(
+        OvertimeApplication.objects.filter(
+            person=person,
+            date__gte=cutoff_start,
+            date__lte=cutoff_end,
+            status='APPROVED',
+            is_archived=False,
+        ).values_list('date', flat=True)
+    )
+
     total_actual_hours = Decimal('0.00')
     total_tardiness_mins = 0
     total_ot_mins = 0
+    unapproved_ot_mins = 0
     days_present = 0
     leave_days = 0
 
     for r in records:
         total_actual_hours += r.actual_hours
         total_tardiness_mins += r.tardiness_minutes
-        total_ot_mins += r.overtime_regular_minutes
+        if r.date in approved_ot_dates:
+            total_ot_mins += r.overtime_regular_minutes
+        else:
+            unapproved_ot_mins += r.overtime_regular_minutes
         if r.status in ('PRESENT', 'LATE', 'HALF_DAY', 'BUSINESS_TRIP'):
             days_present += 1
         elif r.status == 'ON_LEAVE':
@@ -124,12 +143,9 @@ def calculate_person_cutoff_payroll(
             basic_pay = round_curr(hourly_rate * total_actual_hours)
 
     elif rate_type == 'MONTHLY':
-        hourly_rate = round_curr(base_rate / (Decimal(working_days_in_cutoff * 2) * Decimal('8.00')))
+        hourly_rate = round_curr(base_rate / Decimal('192.00'))
         monthly_equivalent = base_rate
-        # Worked Days = total_hours / 8
-        worked_days = total_actual_hours / Decimal('8.00')
-        cutoff_basic = base_rate / Decimal('2.00')
-        basic_pay = round_curr((worked_days * cutoff_basic) / Decimal(working_days_in_cutoff))
+        basic_pay = round_curr(base_rate / Decimal('2.00'))
 
     elif rate_type == 'HOURLY':
         hourly_rate = base_rate
@@ -144,10 +160,11 @@ def calculate_person_cutoff_payroll(
 
     gross_pay = basic_pay + ot_pay
 
-    # Deductions
+    # Deductions: only MONTHLY is paid full semi-monthly base and deducts tardiness separately;
+    # DAILY and HOURLY already reflect late arrival via reduced total_actual_hours.
     tardiness_deduction = Decimal('0.00')
-    if include_tardiness and total_tardiness_mins > 0 and hourly_rate > 0:
-        tardiness_deduction = round_curr((hourly_rate / Decimal('60')) * Decimal(total_tardiness_mins))
+    if rate_type == 'MONTHLY' and include_tardiness and total_tardiness_mins > 0 and hourly_rate > 0:
+        tardiness_deduction = round_curr((hourly_rate * Decimal(total_tardiness_mins)) / Decimal('60'))
 
     # Statutory Deductions (only apply to Regular Employees with non-zero gross and enabled statutory deductions)
     sss_deduction = Decimal('0.00')
@@ -166,7 +183,10 @@ def calculate_person_cutoff_payroll(
 
         # Sequencing: Gross -> Contributions -> Taxable Base -> Withholding Tax
         taxable_base = max(Decimal('0.00'), gross_pay - (sss_deduction + philhealth_deduction + pagibig_deduction + tardiness_deduction))
-        withholding_tax = calculate_withholding_tax(taxable_base)
+        if include_tax:
+            withholding_tax = calculate_withholding_tax(taxable_base)
+        else:
+            withholding_tax = Decimal('0.00')
 
     total_deductions = tardiness_deduction + sss_deduction + philhealth_deduction + pagibig_deduction + withholding_tax
     shortfall = total_deductions - gross_pay
@@ -231,6 +251,12 @@ def calculate_person_cutoff_payroll(
         'person': person,
         'cutoff_start': cutoff_start,
         'cutoff_end': cutoff_end,
+        'basic_pay': basic_pay,
+        'hourly_rate': hourly_rate,
+        'ot_pay': ot_pay,
+        'tardiness_deduction': tardiness_deduction,
+        'total_tardiness_mins': total_tardiness_mins,
+        'unapproved_ot_mins': unapproved_ot_mins,
         'gross_pay': gross_pay,
         'total_deductions': total_deductions,
         'net_pay': net_pay,
@@ -251,7 +277,8 @@ def run_cutoff_payroll_batch(
     include_tardiness=True,
     include_sss=True,
     include_philhealth=True,
-    include_pagibig=True
+    include_pagibig=True,
+    include_tax: bool = True
 ):
     """
     Executes batch payroll calculation across active personnel with positive base rates for a cutoff window.
@@ -264,6 +291,19 @@ def run_cutoff_payroll_batch(
     results = []
     with transaction.atomic():
         for person in persons:
+            existing = PayrollRecord.objects.select_for_update().filter(
+                person=person,
+                cutoff_start=cutoff_start,
+                cutoff_end=cutoff_end,
+            ).first()
+
+            if existing and existing.status in ('LOCKED', 'PAID'):
+                logger.warning(
+                    "Skipping LOCKED/PAID payroll record for person=%s cutoff=%s-%s",
+                    person.id, cutoff_start, cutoff_end,
+                )
+                continue
+
             calc = calculate_person_cutoff_payroll(
                 person=person,
                 cutoff_start=cutoff_start,
@@ -273,7 +313,8 @@ def run_cutoff_payroll_batch(
                 include_tardiness=include_tardiness,
                 include_sss=include_sss,
                 include_philhealth=include_philhealth,
-                include_pagibig=include_pagibig
+                include_pagibig=include_pagibig,
+                include_tax=include_tax
             )
 
             # Update or create PayrollRecord

@@ -15,6 +15,7 @@ class Shift(BaseModel):
     grace_period_mins = models.IntegerField(default=10)
     is_flexible = models.BooleanField(default=False)
     is_field_ob = models.BooleanField(default=False)
+    is_overnight = models.BooleanField(default=False)
 
     class Meta:
         db_table = 'shifts'

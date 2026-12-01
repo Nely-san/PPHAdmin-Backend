@@ -17,10 +17,15 @@ except ImportError:
 
 from users.models import Person
 from scheduling.models import Shift, Schedule
+from settings.models import SystemParameter
 from biometrics_attendance.models import (
     BiometricImportBatch, BiometricLog, AttendanceRecord, AbnormalClocking,
     BiometricEnrollment
 )
+
+def get_system_parameter(key, default=None):
+    param = SystemParameter.objects.filter(key=key, is_archived=False).first()
+    return param.value if param is not None else default
 
 def make_aware_if_needed(dt):
     if dt and timezone.is_naive(dt):
@@ -191,21 +196,175 @@ def _parse_biometric_workbook(book):
     return []
 
 
+def _parse_period_text(val, default_year=None):
+    """
+    Parse a period string like 'Period : 2026/07/20 ~ 08/03' or '07/20 ~ 08/03'
+    into (start_date, end_date). Falls back to current year if year prefix is absent,
+    and rolls end_date forward by 1 year if end_date < start_date (e.g. Dec ~ Jan).
+    """
+    matches = re.findall(r'(?:(\d{4})/)?(\d{1,2})/(\d{1,2})', str(val))
+    if not matches:
+        return None, None
+
+    base_year = default_year or date.today().year
+    y1, m1, d1 = matches[0]
+    start_year = int(y1) if y1 else base_year
+    start_date = _build_date(start_year, int(m1), int(d1))
+    if not start_date:
+        return None, None
+
+    if len(matches) >= 2:
+        y2, m2, d2 = matches[1]
+        end_year = int(y2) if y2 else start_year
+        end_date = _build_date(end_year, int(m2), int(d2))
+        if not end_date:
+            return None, None
+        if end_date < start_date:
+            try:
+                end_date = end_date.replace(year=end_date.year + 1)
+            except ValueError:
+                end_date = date(end_date.year + 1, 2, 28)
+    else:
+        end_date = start_date
+
+    return start_date, end_date
+
+
 def _parse_period(sheet):
     """
     Find the 'Period : 2026/07/01 ~ 07/14' line and return
-    (year, month_start) so day numbers can be turned into full dates.
+    (start_date, end_date) as datetime.date objects.
     """
+    if isinstance(sheet, str):
+        return _parse_period_text(sheet)
     for r in range(min(6, sheet.nrows)):
         for c in range(sheet.ncols):
             val = str(sheet.cell_value(r, c))
             if 'period' in val.lower() or '~' in val:
-                m = re.search(r'(\d{4})/(\d{1,2})/(\d{1,2})', val)
-                if m:
-                    year = int(m.group(1))
-                    month = int(m.group(2))
-                    return year, month
+                start_date, end_date = _parse_period_text(val)
+                if start_date and end_date:
+                    return start_date, end_date
     return None, None
+
+
+def _resolve_period_date(start_date, end_date, day_num):
+    """
+    Map a calendar day column number (1..31) onto the appropriate month/year
+    within (start_date, end_date), handling cross-month and cross-year periods.
+    """
+    if not start_date or not end_date:
+        return None
+    if (start_date.year, start_date.month) == (end_date.year, end_date.month):
+        return _build_date(start_date.year, start_date.month, day_num)
+    if day_num >= start_date.day:
+        return _build_date(start_date.year, start_date.month, day_num)
+    if day_num <= end_date.day:
+        return _build_date(end_date.year, end_date.month, day_num)
+    return _build_date(start_date.year, start_date.month, day_num)
+
+
+def _classify_punches(times, shift=None):
+    """
+    Classify raw punch `time` objects for a day into am_in / am_out / pm_in / pm_out.
+    - Overnight shifts: first punch -> am_in, last punch -> pm_out.
+    - 2-punch daytime entries in 05:00-23:00 with second > first + 60m:
+      * second >= 13:00 -> whole-day pair (am_in, pm_out)
+      * second <= 12:59 -> AM half-day pair (am_in, am_out)
+    - 4+ punches with lunch-out <= 12:xx and lunch-in >= 12:xx: preserves break-out in am_out
+      and break-in in pm_in without overwriting am_out/pm_in.
+    """
+    am_in = am_out = pm_in = pm_out = None
+    if not times:
+        return {'am_in': None, 'am_out': None, 'pm_in': None, 'pm_out': None}
+
+    if shift and getattr(shift, 'is_overnight', False):
+        if len(times) == 1:
+            am_in = times[0]
+        else:
+            am_in = times[0]
+            pm_out = times[-1]
+        return {'am_in': am_in, 'am_out': None, 'pm_in': None, 'pm_out': pm_out}
+
+    if len(times) == 2:
+        t0, t1 = times[0], times[1]
+        in_range = (time(5, 0) <= t0 <= time(23, 0)) and (time(5, 0) <= t1 <= time(23, 0))
+        m0 = t0.hour * 60 + t0.minute
+        m1 = t1.hour * 60 + t1.minute
+        if in_range and m1 > m0 + 60:
+            if t0.hour < 12 and t1.hour >= 13:
+                return {'am_in': t0, 'am_out': None, 'pm_in': None, 'pm_out': t1}
+            if t0.hour < 12 and t1.hour <= 12:
+                return {'am_in': t0, 'am_out': t1, 'pm_in': None, 'pm_out': None}
+
+    if len(times) >= 4 and times[0].hour < 12 and times[-1].hour >= 13:
+        am_in = times[0]
+        pm_out = times[-1]
+        for t in times[1:-1]:
+            if am_out is None and t.hour <= 12:
+                am_out = t
+            elif pm_in is None and t.hour >= 12:
+                pm_in = t
+        return {'am_in': am_in, 'am_out': am_out, 'pm_in': pm_in, 'pm_out': pm_out}
+
+    for t in times:
+        if t.hour < 12 and am_in is None:        am_in = t
+        elif t.hour < 12 and am_out is None:     am_out = t
+        elif t.hour >= 12 and pm_in is None:     pm_in = t
+        elif t.hour >= 12 and pm_out is None:    pm_out = t
+        elif t.hour >= 12:                       pm_out = t
+
+    return {'am_in': am_in, 'am_out': am_out, 'pm_in': pm_in, 'pm_out': pm_out}
+
+
+def _merge_overnight_punches(rows, shift):
+    """
+    Combine adjacent single-punch overnight rows ([evening D], [morning D+1]) into one
+    record on date D with am_in=<evening> and pm_out=<morning> when shift.is_overnight.
+    """
+    if not rows or not (shift and getattr(shift, 'is_overnight', False)):
+        return rows
+
+    shift_start_t = parse_time_str(shift.start_time) or time(22, 0)
+    ordered = sorted(rows, key=lambda r: (str(r.get('biometric_id') or ''), r['date']))
+    merged = []
+    i = 0
+    while i < len(ordered):
+        cur = dict(ordered[i])
+        cur_punches = [t for t in (cur.get('am_in'), cur.get('am_out'), cur.get('pm_in'), cur.get('pm_out')) if t]
+
+        if i + 1 < len(ordered):
+            nxt = ordered[i + 1]
+            same_bio = (cur.get('biometric_id') or '') == (nxt.get('biometric_id') or '')
+            next_day = cur.get('date') and nxt.get('date') == cur['date'] + timedelta(days=1)
+            nxt_punches = [t for t in (nxt.get('am_in'), nxt.get('am_out'), nxt.get('pm_in'), nxt.get('pm_out')) if t]
+
+            if same_bio and next_day and len(cur_punches) == 1 and len(nxt_punches) >= 1:
+                evening_t = cur_punches[0]
+                morning_t = nxt_punches[0]
+                if (evening_t >= shift_start_t or evening_t.hour >= 18) and morning_t < shift_start_t:
+                    cur['am_in'] = evening_t
+                    cur['am_out'] = None
+                    cur['pm_in'] = None
+                    cur['pm_out'] = morning_t
+                    merged.append(cur)
+                    if len(nxt_punches) == 1:
+                        i += 2
+                        continue
+                    rem = dict(nxt)
+                    rem.update(_classify_punches(nxt_punches[1:], shift=shift))
+                    ordered[i + 1] = rem
+                    i += 1
+                    continue
+
+        if len(cur_punches) >= 2:
+            cur.update(_classify_punches(cur_punches, shift=shift))
+        elif len(cur_punches) == 1 and cur.get('pm_in') and not cur.get('am_in'):
+            cur['am_in'] = cur['pm_in']
+            cur['pm_in'] = None
+        merged.append(cur)
+        i += 1
+
+    return merged
 
 
 def _parse_logs_sheet(sheet, abnormal, schedule):
@@ -221,8 +380,8 @@ def _parse_logs_sheet(sheet, abnormal, schedule):
       Row 7: person header block 2
       ...
     """
-    year, month = _parse_period(sheet)
-    if not year:
+    start_date, end_date = _parse_period(sheet)
+    if not start_date:
         print("[biometrics] Logs sheet: could not parse Period, aborting")
         return []
 
@@ -238,7 +397,7 @@ def _parse_logs_sheet(sheet, abnormal, schedule):
                     day_map[dv] = c
             except (ValueError, TypeError):
                 pass
-        if len(day_map) >= 20:
+        if len(day_map) >= 10:
             day_columns = day_map
             day_row = r
             break
@@ -286,20 +445,10 @@ def _parse_logs_sheet(sheet, abnormal, schedule):
                 times = _extract_times_from_cell(cell_val)
                 if not times:
                     continue
-                date_val = _build_date(year, month, day)
+                date_val = _resolve_period_date(start_date, end_date, day)
                 if not date_val:
                     continue
-                am_in = am_out = pm_in = pm_out = None
-                for t in times:
-                    if t.hour < 12 and am_in is None:        am_in = t
-                    elif t.hour < 12 and am_out is None:     am_out = t
-                    elif t.hour >= 12 and pm_in is None:     pm_in = t
-                    elif t.hour >= 12 and pm_out is None:    pm_out = t
-                    elif t.hour >= 12:                       pm_out = t
-                person_punches[date_val] = {
-                    'am_in': am_in, 'am_out': am_out,
-                    'pm_in': pm_in, 'pm_out': pm_out,
-                }
+                person_punches[date_val] = _classify_punches(times)
 
             # Step 2: emit records for every scheduled day, plus any punch day
             bio_id = current_person['bio_id']
@@ -379,13 +528,13 @@ def _parse_abnormal_annotations(sheet):
         }
     return annotations
 
-def _parse_shifts_sheet(sheet, year, month):
+def _parse_shifts_sheet(sheet, start_date, end_date):
     """
     Parse the Shifts sheet into a schedule set.
     Returns {(bio_id_str, date): True} for Mon-Fri days where the person
     has a '1' flag. Weekends (Sa/Su) and days without '1' are omitted.
     """
-    if year is None or month is None:
+    if start_date is None or end_date is None:
         return {}
 
     # Locate day-number row and weekday-label row within first 5 rows
@@ -444,7 +593,7 @@ def _parse_shifts_sheet(sheet, year, month):
                 continue                     # requirement: no weekends
             cell_str = str(sheet.cell_value(r, col)).strip()
             if cell_str == '1':
-                d = _build_date(year, month, day_num)
+                d = _resolve_period_date(start_date, end_date, day_num)
                 if d:
                     schedule[(bio_id, d)] = True
 
@@ -671,7 +820,14 @@ def normalize_raw_row(row_dict):
 
 
 def compute_daily_attendance(person, record_date, am_in_t, am_out_t, pm_in_t, pm_out_t, ot_in_t, ot_out_t, shift=None):
-    grace_mins = shift.grace_period_mins if shift else 10
+    if shift:
+        grace_mins = shift.grace_period_mins
+    else:
+        try:
+            grace_mins = int(get_system_parameter('attendance_grace_period', 10))
+        except (TypeError, ValueError):
+            grace_mins = 10
+    is_overnight = bool(shift and getattr(shift, 'is_overnight', False))
     start_str = shift.start_time if shift else '09:00'
     end_str = shift.end_time if shift else '18:00'
     shift_start_t = parse_time_str(start_str) or time(9, 0)
@@ -690,10 +846,18 @@ def compute_daily_attendance(person, record_date, am_in_t, am_out_t, pm_in_t, pm
         datetime.combine(record_date, pm_in_t),
         timezone.get_current_timezone(),
     ) if pm_in_t else None
-    dt_pm_out = timezone.make_aware(
-        datetime.combine(record_date, pm_out_t),
-        timezone.get_current_timezone(),
-    ) if pm_out_t else None
+    if pm_out_t:
+        pm_out_date = (
+            record_date + timedelta(days=1)
+            if is_overnight and am_in_t and pm_out_t < am_in_t
+            else record_date
+        )
+        dt_pm_out = timezone.make_aware(
+            datetime.combine(pm_out_date, pm_out_t),
+            timezone.get_current_timezone(),
+        )
+    else:
+        dt_pm_out = None
     dt_ot_in = timezone.make_aware(
         datetime.combine(record_date, ot_in_t),
         timezone.get_current_timezone(),
@@ -707,8 +871,13 @@ def compute_daily_attendance(person, record_date, am_in_t, am_out_t, pm_in_t, pm
         datetime.combine(record_date, shift_start_t),
         timezone.get_current_timezone(),
     )
+    shift_end_date = (
+        record_date + timedelta(days=1)
+        if is_overnight and shift_end_t < shift_start_t
+        else record_date
+    )
     shift_end_dt = timezone.make_aware(
-        datetime.combine(record_date, shift_end_t),
+        datetime.combine(shift_end_date, shift_end_t),
         timezone.get_current_timezone(),
     )
 
@@ -861,6 +1030,35 @@ def process_biometric_import(file_obj, file_name, user_identifier='SYSTEM'):
 
         default_shift = Shift.objects.filter(code='DAY', is_archived=False).first()
 
+        # Merge adjacent single-punch overnight rows per employee when their shift is overnight.
+        overnight_shifts_by_bio = {}
+        for bid in file_bio_ids:
+            if bid in revoked_external_ids:
+                continue
+            p = Person.objects.filter(biometric_id=bid, is_archived=False).first()
+            if p:
+                p_shift = None
+                sched = Schedule.objects.filter(person=p, is_archived=False, shift__isnull=False).order_by('-date').first()
+                if sched and sched.shift:
+                    p_shift = sched.shift
+                elif p.shift_code:
+                    p_shift = Shift.objects.filter(code=p.shift_code, is_archived=False).first()
+                if p_shift and getattr(p_shift, 'is_overnight', False):
+                    overnight_shifts_by_bio[bid] = p_shift
+
+        if overnight_shifts_by_bio:
+            merged_records = []
+            by_bio = {}
+            for raw in raw_records:
+                bid = raw.get('biometric_id')
+                if bid in overnight_shifts_by_bio:
+                    by_bio.setdefault(bid, []).append(raw)
+                else:
+                    merged_records.append(raw)
+            for bid, rows_for_person in by_bio.items():
+                merged_records.extend(_merge_overnight_punches(rows_for_person, overnight_shifts_by_bio[bid]))
+            raw_records = merged_records
+
         for raw in raw_records:
             bio_id = raw.get('biometric_id')
             rec_date = raw.get('date')
@@ -942,7 +1140,11 @@ def process_biometric_import(file_obj, file_name, user_identifier='SYSTEM'):
                         print(f"[biometrics] reused existing person bio_id={bio_id} name={person.name}")
 
             schedule = Schedule.objects.filter(person=person, date=rec_date, is_archived=False).first()
-            shift = schedule.shift if schedule and schedule.shift else default_shift
+            shift = schedule.shift if schedule and schedule.shift else None
+            if not shift and person.shift_code:
+                shift = Shift.objects.filter(code=person.shift_code, is_archived=False).first()
+            if not shift:
+                shift = default_shift
 
             existing_record = AttendanceRecord.objects.filter(person=person, date=rec_date).first()
             if existing_record and existing_record.is_locked:
@@ -968,12 +1170,12 @@ def process_biometric_import(file_obj, file_name, user_identifier='SYSTEM'):
                 shift=shift
             )
 
-            # PATCH 11: prefer device-provided tardiness/early-leave annotations
-            device_tardiness = raw.get('_tardiness_minutes')
+            # PATCH 11: prefer device-provided tardiness/early-leave annotations only when positive
+            device_tardiness = raw.get('_tardiness_minutes') or 0
             device_early_leave = raw.get('_early_leave_minutes')
-            if device_tardiness is not None:
+            if int(device_tardiness) > 0:
                 computed['tardiness_minutes'] = int(device_tardiness)
-                computed['tardiness_count'] = 1 if device_tardiness > 0 else 0
+                computed['tardiness_count'] = 1
             if device_early_leave is not None:
                 computed['early_leave_minutes'] = int(device_early_leave)
                 computed['early_leave_count'] = 1 if device_early_leave > 0 else 0

@@ -67,6 +67,7 @@ class PayrollCalculateSerializer(serializers.Serializer):
     include_sss = serializers.BooleanField(required=False, default=True)
     include_philhealth = serializers.BooleanField(required=False, default=True)
     include_pagibig = serializers.BooleanField(required=False, default=True)
+    include_tax = serializers.BooleanField(required=False, default=True)
 
 
 class PayrollLockSerializer(serializers.Serializer):

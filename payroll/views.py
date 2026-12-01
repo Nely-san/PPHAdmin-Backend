@@ -93,7 +93,8 @@ class PayrollRecordViewSet(viewsets.ModelViewSet):
             include_tardiness=data.get('include_tardiness', True),
             include_sss=data.get('include_sss', True),
             include_philhealth=data.get('include_philhealth', True),
-            include_pagibig=data.get('include_pagibig', True)
+            include_pagibig=data.get('include_pagibig', True),
+            include_tax=data.get('include_tax', True)
         )
 
         return Response({

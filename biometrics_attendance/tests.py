@@ -696,3 +696,313 @@ class ActiveBiometricEnrollmentDatabaseConstraintTests(TransactionTestCase):
 
         self.assertEqual(active.status, 'ENROLLED')
         self.assertTrue(active.is_active)
+
+
+class Batch2BiometricsEngineTests(APITestCase):
+    def setUp(self):
+        self.day_shift = Shift.objects.create(
+            code='DAY',
+            name='Day Shift',
+            start_time='09:00',
+            end_time='18:00',
+            work_hours=Decimal('8.00'),
+            grace_period_mins=10,
+            is_overnight=False,
+        )
+        self.night_shift = Shift.objects.create(
+            code='NIGHT',
+            name='Night Shift',
+            start_time='22:00',
+            end_time='07:00',
+            work_hours=Decimal('8.00'),
+            grace_period_mins=10,
+            is_overnight=True,
+        )
+        self.person = Person.objects.create(
+            biometric_id='201',
+            name='Batch2 Biometrics Worker',
+            person_type='EMPLOYEE',
+            rate_type='DAILY',
+            base_rate=Decimal('500.00'),
+            status='ACTIVE',
+        )
+
+    def test_two_punch_whole_day(self):
+        from biometrics_attendance.engine import _classify_punches
+
+        punches = _classify_punches([time(9, 0), time(18, 0)], shift=self.day_shift)
+        self.assertEqual(punches['am_in'], time(9, 0))
+        self.assertIsNone(punches['am_out'])
+        self.assertIsNone(punches['pm_in'])
+        self.assertEqual(punches['pm_out'], time(18, 0))
+
+        res = compute_daily_attendance(
+            person=self.person,
+            record_date=date(2026, 7, 1),
+            am_in_t=punches['am_in'],
+            am_out_t=punches['am_out'],
+            pm_in_t=punches['pm_in'],
+            pm_out_t=punches['pm_out'],
+            ot_in_t=None,
+            ot_out_t=None,
+            shift=self.day_shift,
+        )
+        self.assertEqual(res['actual_hours'], Decimal('8.00'))
+        self.assertFalse(res['is_abnormal'])
+        self.assertIsNone(res['anomaly_reason'])
+
+    def test_two_punch_late_whole_day(self):
+        from biometrics_attendance.engine import _classify_punches
+
+        punches = _classify_punches([time(9, 15), time(18, 0)], shift=self.day_shift)
+        self.assertEqual(punches['am_in'], time(9, 15))
+        self.assertEqual(punches['pm_out'], time(18, 0))
+
+        res = compute_daily_attendance(
+            person=self.person,
+            record_date=date(2026, 7, 2),
+            am_in_t=punches['am_in'],
+            am_out_t=punches['am_out'],
+            pm_in_t=punches['pm_in'],
+            pm_out_t=punches['pm_out'],
+            ot_in_t=None,
+            ot_out_t=None,
+            shift=self.day_shift,
+        )
+        self.assertEqual(res['actual_hours'], Decimal('7.75'))
+        self.assertEqual(res['tardiness_minutes'], 15)
+        self.assertEqual(res['status'], 'LATE')
+
+    def test_two_punch_half_day_am_only(self):
+        from biometrics_attendance.engine import _classify_punches
+
+        punches = _classify_punches([time(9, 0), time(12, 30)], shift=self.day_shift)
+        self.assertEqual(punches['am_in'], time(9, 0))
+        self.assertEqual(punches['am_out'], time(12, 30))
+        self.assertIsNone(punches['pm_in'])
+        self.assertIsNone(punches['pm_out'])
+
+        res = compute_daily_attendance(
+            person=self.person,
+            record_date=date(2026, 7, 3),
+            am_in_t=punches['am_in'],
+            am_out_t=punches['am_out'],
+            pm_in_t=punches['pm_in'],
+            pm_out_t=punches['pm_out'],
+            ot_in_t=None,
+            ot_out_t=None,
+            shift=self.day_shift,
+        )
+        self.assertEqual(res['actual_hours'], Decimal('3.50'))
+
+    def test_four_punch_with_break(self):
+        from biometrics_attendance.engine import _classify_punches
+
+        punches = _classify_punches(
+            [time(9, 0), time(12, 0), time(13, 0), time(18, 0)],
+            shift=self.day_shift,
+        )
+        self.assertEqual(punches['am_in'], time(9, 0))
+        self.assertEqual(punches['am_out'], time(12, 0))
+        self.assertEqual(punches['pm_in'], time(13, 0))
+        self.assertEqual(punches['pm_out'], time(18, 0))
+
+        res = compute_daily_attendance(
+            person=self.person,
+            record_date=date(2026, 7, 4),
+            am_in_t=punches['am_in'],
+            am_out_t=punches['am_out'],
+            pm_in_t=punches['pm_in'],
+            pm_out_t=punches['pm_out'],
+            ot_in_t=None,
+            ot_out_t=None,
+            shift=self.day_shift,
+        )
+        self.assertEqual(res['actual_hours'], Decimal('8.00'))
+        self.assertFalse(res['is_abnormal'])
+
+    def test_night_shift_overnight_rollover(self):
+        from biometrics_attendance.engine import _classify_punches, _merge_overnight_punches
+
+        punches = _classify_punches([time(22, 0), time(7, 0)], shift=self.night_shift)
+        self.assertEqual(punches['am_in'], time(22, 0))
+        self.assertEqual(punches['pm_out'], time(7, 0))
+
+        res = compute_daily_attendance(
+            person=self.person,
+            record_date=date(2026, 7, 5),
+            am_in_t=punches['am_in'],
+            am_out_t=None,
+            pm_in_t=None,
+            pm_out_t=punches['pm_out'],
+            ot_in_t=None,
+            ot_out_t=None,
+            shift=self.night_shift,
+        )
+        self.assertEqual(res['actual_hours'], Decimal('8.00'))
+        self.assertEqual(res['tardiness_minutes'], 0)
+        self.assertEqual(res['status'], 'PRESENT')
+        self.assertFalse(res['is_abnormal'])
+
+        # Also verify adjacent single-punch rows merge cleanly
+        merged = _merge_overnight_punches([
+            {
+                'biometric_id': '201',
+                'date': date(2026, 7, 5),
+                'am_in': None, 'am_out': None, 'pm_in': time(22, 0), 'pm_out': None,
+            },
+            {
+                'biometric_id': '201',
+                'date': date(2026, 7, 6),
+                'am_in': time(7, 0), 'am_out': None, 'pm_in': None, 'pm_out': None,
+            },
+        ], shift=self.night_shift)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]['date'], date(2026, 7, 5))
+        self.assertEqual(merged[0]['am_in'], time(22, 0))
+        self.assertEqual(merged[0]['pm_out'], time(7, 0))
+
+    def test_night_shift_same_night(self):
+        res = compute_daily_attendance(
+            person=self.person,
+            record_date=date(2026, 7, 7),
+            am_in_t=time(22, 0),
+            am_out_t=None,
+            pm_in_t=None,
+            pm_out_t=time(23, 30),
+            ot_in_t=None,
+            ot_out_t=None,
+            shift=self.night_shift,
+        )
+        self.assertEqual(res['actual_hours'], Decimal('1.50'))
+
+    def test_day_shift_unaffected_by_overnight_flag(self):
+        res = compute_daily_attendance(
+            person=self.person,
+            record_date=date(2026, 7, 8),
+            am_in_t=time(9, 0),
+            am_out_t=None,
+            pm_in_t=None,
+            pm_out_t=time(18, 0),
+            ot_in_t=None,
+            ot_out_t=None,
+            shift=self.day_shift,
+        )
+        self.assertEqual(res['actual_hours'], Decimal('8.00'))
+
+    def test_parse_period_same_month(self):
+        from biometrics_attendance.engine import _parse_period
+
+        start_d, end_d = _parse_period('Period : 2026/07/01 ~ 07/14')
+        self.assertEqual(start_d, date(2026, 7, 1))
+        self.assertEqual(end_d, date(2026, 7, 14))
+
+    def test_parse_period_cross_month(self):
+        from datetime import timedelta
+        from biometrics_attendance.engine import _parse_period, _resolve_period_date
+
+        start_d, end_d = _parse_period('Period : 2026/07/20 ~ 08/03')
+        self.assertEqual(start_d, date(2026, 7, 20))
+        self.assertEqual(end_d, date(2026, 8, 3))
+
+        day_cols = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 1, 2, 3]
+        resolved = [_resolve_period_date(start_d, end_d, d) for d in day_cols]
+        self.assertEqual(len(resolved), 15)
+        self.assertEqual(resolved[0], date(2026, 7, 20))
+        self.assertEqual(resolved[-1], date(2026, 8, 3))
+        self.assertEqual(
+            resolved,
+            [start_d + timedelta(days=i) for i in range(15)],
+        )
+
+    def test_parse_period_cross_year(self):
+        from datetime import timedelta
+        from biometrics_attendance.engine import _parse_period, _resolve_period_date
+
+        start_d, end_d = _parse_period('Period : 2026/12/20 ~ 01/03')
+        self.assertEqual(start_d, date(2026, 12, 20))
+        self.assertEqual(end_d, date(2027, 1, 3))
+
+        day_cols = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 1, 2, 3]
+        resolved = [_resolve_period_date(start_d, end_d, d) for d in day_cols]
+        self.assertEqual(len(resolved), 15)
+        self.assertEqual(resolved[-1], date(2027, 1, 3))
+        self.assertEqual(
+            resolved,
+            [start_d + timedelta(days=i) for i in range(15)],
+        )
+
+    def test_parse_period_no_year_prefix(self):
+        from biometrics_attendance.engine import _parse_period
+
+        cur_year = date.today().year
+        start_d, end_d = _parse_period('07/20 ~ 08/03')
+        self.assertEqual(start_d, date(cur_year, 7, 20))
+        self.assertEqual(end_d, date(cur_year, 8, 3))
+
+    def test_grace_falls_back_to_system_parameter(self):
+        from settings.models import SystemParameter
+
+        SystemParameter.objects.create(
+            key='attendance_grace_period',
+            value='15',
+            category='ATTENDANCE',
+        )
+        res = compute_daily_attendance(
+            person=self.person,
+            record_date=date(2026, 7, 9),
+            am_in_t=time(9, 12),
+            am_out_t=None,
+            pm_in_t=None,
+            pm_out_t=time(18, 0),
+            ot_in_t=None,
+            ot_out_t=None,
+            shift=None,
+        )
+        self.assertEqual(res['tardiness_minutes'], 0)
+        self.assertEqual(res['status'], 'PRESENT')
+
+    def test_device_tardiness_override_only_when_positive(self):
+        raw_zero = [{
+            'biometric_id': '201',
+            'name': self.person.name,
+            'date': date(2026, 7, 10),
+            'am_in': time(9, 15),
+            'am_out': None,
+            'pm_in': None,
+            'pm_out': time(18, 0),
+            'overtime_in': None,
+            'overtime_out': None,
+            '_tardiness_minutes': 0,
+            '_early_leave_minutes': 0,
+        }]
+        with patch(
+            'biometrics_attendance.engine.extract_rows_from_file',
+            return_value=raw_zero,
+        ):
+            process_biometric_import(io.BytesIO(b''), 'device-zero-tardy.xls')
+
+        rec = AttendanceRecord.objects.get(person=self.person, date=date(2026, 7, 10))
+        self.assertEqual(rec.tardiness_minutes, 15)
+
+        raw_pos = [{
+            'biometric_id': '201',
+            'name': self.person.name,
+            'date': date(2026, 7, 11),
+            'am_in': time(9, 5),
+            'am_out': None,
+            'pm_in': None,
+            'pm_out': time(18, 0),
+            'overtime_in': None,
+            'overtime_out': None,
+            '_tardiness_minutes': 10,
+            '_early_leave_minutes': 0,
+        }]
+        with patch(
+            'biometrics_attendance.engine.extract_rows_from_file',
+            return_value=raw_pos,
+        ):
+            process_biometric_import(io.BytesIO(b''), 'device-pos-tardy.xls')
+
+        rec2 = AttendanceRecord.objects.get(person=self.person, date=date(2026, 7, 11))
+        self.assertEqual(rec2.tardiness_minutes, 10)
