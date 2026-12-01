@@ -9,6 +9,7 @@ class ShiftSerializer(serializers.ModelSerializer):
             'id', 'code', 'name', 'start_time', 'end_time',
             'break_start_time', 'break_end_time', 'work_hours',
             'grace_period_mins', 'is_flexible', 'is_field_ob',
+            'is_overnight',
             'is_archived', 'archived_at', 'archived_by', 'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at', 'is_archived', 'archived_at', 'archived_by']
