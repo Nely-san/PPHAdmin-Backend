@@ -30,6 +30,7 @@ from users.models import (
     CharacterReference,
     Role,
     PagePermission,
+    UserPagePermission,
     Notification,
     NotificationPreference,
     RegistrationSetting,
@@ -97,6 +98,82 @@ class HasUserManagementDeletePermission(permissions.BasePermission):
         )
 
 
+class HasUserListPermission(permissions.BasePermission):
+    """
+    Allows viewing user directory for SUPER_ADMIN/is_superuser or holders of
+    view permission on user-management, roles-permissions, archive-vault, or hr-archive.
+    """
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if not getattr(user, 'is_active', False) or getattr(user, 'is_archived', False):
+            return False
+        role_code = getattr(getattr(user, 'role', None), 'code', None)
+        if getattr(user, 'is_superuser', False) or role_code == 'SUPER_ADMIN':
+            return True
+        return any(
+            has_page_permission(user, key, 'view')
+            for key in ('user-management', 'roles-permissions', 'archive-vault', 'hr-archive')
+        )
+
+
+class HasUserEditPermission(permissions.BasePermission):
+    """
+    Allows creating/editing user accounts for user-management:edit or roles-permissions:edit,
+    plus narrow archive-state restoration (is_active/is_archived/email only) for archive-vault:edit.
+    Blocks privilege-escalation keys on payloads from callers without sufficient privilege.
+    """
+    PRIVILEGE_READONLY_KEYS = frozenset({
+        'is_staff',
+        'approval_status',
+        'approved_by',
+        'approved_at',
+        'rejection_reason',
+    })
+    PERM_KEYS = frozenset({
+        'page_codes',
+        'pageCodes',
+        'custom_permissions',
+        'customPermissions',
+    })
+    RESTORE_ONLY_KEYS = frozenset({
+        'is_active',
+        'isActive',
+        'is_archived',
+        'isArchived',
+        'email',
+    })
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if not getattr(user, 'is_active', False) or getattr(user, 'is_archived', False):
+            return False
+
+        role_code = getattr(getattr(user, 'role', None), 'code', None)
+        is_super_admin = bool(getattr(user, 'is_superuser', False) or role_code == 'SUPER_ADMIN')
+        can_edit_users = has_page_permission(user, 'user-management', 'edit')
+        can_edit_roles = has_page_permission(user, 'roles-permissions', 'edit')
+        can_edit_vault = has_page_permission(user, 'archive-vault', 'edit')
+
+        data = getattr(request, 'data', None)
+        keys = set(data.keys()) if hasattr(data, 'keys') else set()
+
+        if is_super_admin or can_edit_users or can_edit_roles:
+            if not is_super_admin and (keys & self.PRIVILEGE_READONLY_KEYS):
+                return False
+            if not can_edit_users and (keys & self.PERM_KEYS):
+                return False
+            return True
+
+        if can_edit_vault and request.method in ('PUT', 'PATCH'):
+            return bool(keys) and keys.issubset(self.RESTORE_ONLY_KEYS)
+
+        return False
+
+
 class UserViewSet(viewsets.ModelViewSet):
     """
     User account management with Single Super Admin, Undeletable Super Admin protections,
@@ -144,6 +221,10 @@ class UserViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action == 'destroy':
             return [permissions.IsAuthenticated(), HasUserManagementDeletePermission()]
+        if self.action in ['list', 'retrieve']:
+            return [permissions.IsAuthenticated(), HasUserListPermission()]
+        if self.action in ['create', 'update', 'partial_update']:
+            return [permissions.IsAuthenticated(), HasUserEditPermission()]
         return super().get_permissions()
 
     def destroy(self, request, *args, **kwargs):
@@ -303,71 +384,56 @@ class UserViewSet(viewsets.ModelViewSet):
 class HasEmployeePermission(permissions.BasePermission):
     """
     RBAC permission check for Employee / Person profile management endpoints.
-    Allows Super Admins full access.
-    For other users, verifies that their role or custom permissions include
-    'employees' or 'personnel' and that specific actions (view/add/edit/delete) are permitted.
+    Routes module/action checks through has_page_permission() (so UserPagePermission
+    overrides take precedence over role/custom permissions).
+    Profile/date_started writes preserve the explicit 'employees:profiles:edit' gate.
     """
+    @staticmethod
+    def _has_any(user, keys, action):
+        return any(has_page_permission(user, k, action) for k in keys)
+
     def has_permission(self, request, view):
-        if not request.user or not request.user.is_authenticated:
+        user = request.user
+        if not user or not user.is_authenticated:
             return False
-
-        # Super Admin has unrestricted access
-        user_role_code = request.user.role.code if request.user.role else ''
-        if (
-            user_role_code == 'SUPER_ADMIN'
-            or getattr(request.user, 'is_superuser', False)
-        ):
-            return True
-
-        # Collect user's allowed permission codes
-        role_codes = set()
-        if request.user.role:
-            role_codes = set(request.user.role.permissions.values_list('code', flat=True))
-        custom_codes = set(request.user.custom_permissions.values_list('code', flat=True))
-        all_codes = role_codes | custom_codes
 
         action_name = getattr(view, 'action', '')
         if action_name == 'link_biometric':
-            return 'employees:edit' in all_codes or 'personnel:edit' in all_codes
+            return self._has_any(user, ('employees', 'personnel'), 'edit')
         if action_name == 'unlink_biometric':
-            return 'employees:delete' in all_codes or 'personnel:delete' in all_codes
+            return self._has_any(user, ('employees', 'personnel'), 'delete')
 
-        # Check if user has access to employees or personnel module
-        has_employee_module = any(
-            code in all_codes or any(c.startswith(f"{code}:") for c in all_codes)
-            for code in ['employees', 'personnel']
-        )
-        if not has_employee_module:
-            return False
-
-        # Action-level permission check
         if request.method in permissions.SAFE_METHODS:
-            return True
+            return self._has_any(user, ('employees', 'personnel'), 'view')
 
         if request.method == 'POST':
-            if getattr(view, 'action', '') in ['archive_person', 'unarchive_person']:
-                if 'employees:delete' in all_codes or 'personnel:delete' in all_codes:
-                    return True
-                return 'employees' in all_codes or 'personnel' in all_codes
-            if 'employees:add' in all_codes or 'personnel:add' in all_codes:
-                return True
-            return 'employees' in all_codes or 'personnel' in all_codes
+            if action_name in ['archive_person', 'unarchive_person']:
+                return self._has_any(user, ('employees', 'personnel'), 'delete')
+            return self._has_any(user, ('employees', 'personnel'), 'add')
 
         if request.method in ['PUT', 'PATCH']:
             if 'profile' in request.data or 'date_started' in request.data or 'dateStarted' in request.data:
-                if 'employees:profiles:edit' in all_codes:
+                role_code = getattr(getattr(user, 'role', None), 'code', None)
+                if getattr(user, 'is_superuser', False) or role_code == 'SUPER_ADMIN':
                     return True
-                return False
-            if 'employees:edit' in all_codes or 'personnel:edit' in all_codes:
-                return True
-            return 'employees' in all_codes or 'personnel' in all_codes
+                if not getattr(user, 'is_active', False) or getattr(user, 'is_archived', False):
+                    return False
+                if getattr(user, 'role_id', None) is None:
+                    return False
+                override = UserPagePermission.objects.filter(
+                    user=user, page_key='employees:profiles', is_archived=False
+                ).first()
+                if override is not None:
+                    return has_page_permission(user, 'employees:profiles', 'edit')
+                role_codes = set(user.role.permissions.values_list('code', flat=True)) if getattr(user, 'role', None) else set()
+                custom_codes = set(user.custom_permissions.values_list('code', flat=True))
+                return 'employees:profiles:edit' in (role_codes | custom_codes)
+            return self._has_any(user, ('employees', 'personnel'), 'edit')
 
         if request.method == 'DELETE':
-            if 'employees:delete' in all_codes or 'personnel:delete' in all_codes:
-                return True
-            return 'employees' in all_codes or 'personnel' in all_codes
+            return self._has_any(user, ('employees', 'personnel'), 'delete')
 
-        return True
+        return False
 
 
 class PersonViewSet(viewsets.ModelViewSet):

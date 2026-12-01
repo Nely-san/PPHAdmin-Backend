@@ -16,6 +16,11 @@ class UserProfileSerializerHardeningTests(APITestCase):
             code='ADMIN',
             defaults={'name': 'Admin', 'is_system_role': True},
         )
+        perm_um_edit, _ = PagePermission.objects.get_or_create(
+            code='user-management:edit',
+            defaults={'name': 'User Management Edit', 'module': 'SYSTEM'},
+        )
+        self.admin_role.permissions.add(perm_um_edit)
         self.emp_role = Role.objects.create(
             code='TEST_HARDENING_EMP',
             name='Test Hardening Employee',
@@ -64,15 +69,27 @@ class UserProfileSerializerHardeningTests(APITestCase):
             {'role_id': self.super_admin_role.id},
             format='json',
         )
-        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn('role', res.data)
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
         reloaded = User.objects.get(pk=self.employee.pk)
         self.assertEqual(reloaded.role_id, self.emp_role.id)
 
+        # Defense-in-depth: serializer layer also rejects when invoked directly
+        from rest_framework.test import APIRequestFactory
+        req = APIRequestFactory().patch('/')
+        req.user = self.employee
+        ser = UserProfileSerializer(
+            instance=self.employee,
+            data={'role_id': self.super_admin_role.id},
+            partial=True,
+            context={'request': req},
+        )
+        self.assertFalse(ser.is_valid())
+        self.assertIn('role', ser.errors)
+
     def test_employee_cannot_assign_admin(self):
         """
-        Before PR C's HasUserEditPermission is added on UserViewSet,
-        UserProfileSerializer.validate() blocks non-privileged role assignment with HTTP 400.
+        With PR C's HasUserEditPermission in place on UserViewSet,
+        the HTTP PATCH returns 403; serializer-level validation also rejects with 'role' error.
         """
         self.client.force_authenticate(user=self.employee)
         res = self.client.patch(
@@ -80,10 +97,21 @@ class UserProfileSerializerHardeningTests(APITestCase):
             {'role_id': self.admin_role.id},
             format='json',
         )
-        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn('role', res.data)
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
         reloaded = User.objects.get(pk=self.employee.pk)
         self.assertEqual(reloaded.role_id, self.emp_role.id)
+
+        from rest_framework.test import APIRequestFactory
+        req = APIRequestFactory().patch('/')
+        req.user = self.employee
+        ser = UserProfileSerializer(
+            instance=self.employee,
+            data={'role_id': self.admin_role.id},
+            partial=True,
+            context={'request': req},
+        )
+        self.assertFalse(ser.is_valid())
+        self.assertIn('role', ser.errors)
 
     def test_employee_cannot_edit_page_codes(self):
         self.client.force_authenticate(user=self.employee)
@@ -92,11 +120,21 @@ class UserProfileSerializerHardeningTests(APITestCase):
             {'page_codes': ['system-settings']},
             format='json',
         )
-        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn('detail', res.data)
-        self.assertIn('user-management', str(res.data['detail']))
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
         reloaded = User.objects.get(pk=self.employee.pk)
         self.assertEqual(reloaded.custom_permissions.count(), 0)
+
+        from rest_framework.test import APIRequestFactory
+        req = APIRequestFactory().patch('/')
+        req.user = self.employee
+        ser = UserProfileSerializer(
+            instance=self.employee,
+            data={'page_codes': ['system-settings']},
+            partial=True,
+            context={'request': req},
+        )
+        self.assertFalse(ser.is_valid())
+        self.assertIn('user-management', str(ser.errors['detail']))
 
     def test_employee_cannot_edit_custom_permissions(self):
         self.client.force_authenticate(user=self.employee)
@@ -105,13 +143,27 @@ class UserProfileSerializerHardeningTests(APITestCase):
             {'custom_permissions': ['system-settings']},
             format='json',
         )
-        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn('detail', res.data)
-        self.assertIn('user-management', str(res.data['detail']))
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
         reloaded = User.objects.get(pk=self.employee.pk)
         self.assertEqual(reloaded.custom_permissions.count(), 0)
 
+        from rest_framework.test import APIRequestFactory
+        req = APIRequestFactory().patch('/')
+        req.user = self.employee
+        ser = UserProfileSerializer(
+            instance=self.employee,
+            data={'custom_permissions': ['system-settings']},
+            partial=True,
+            context={'request': req},
+        )
+        self.assertFalse(ser.is_valid())
+        self.assertIn('user-management', str(ser.errors['detail']))
+
     def test_employee_cannot_edit_approval_fields(self):
+        """
+        With PR C's HasUserEditPermission on UserViewSet, an employee PATCHing
+        /api/users/{id}/ is blocked with HTTP 403 before serializer validation.
+        """
         self.client.force_authenticate(user=self.employee)
         res = self.client.patch(
             reverse('users-detail', args=[self.employee.pk]),
@@ -122,7 +174,7 @@ class UserProfileSerializerHardeningTests(APITestCase):
             },
             format='json',
         )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
         reloaded = User.objects.get(pk=self.employee.pk)
         self.assertFalse(reloaded.is_staff)
         self.assertEqual(reloaded.approval_status, 'APPROVED')

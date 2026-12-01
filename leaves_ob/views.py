@@ -12,6 +12,7 @@ from leaves_ob.serializers import (
     OvertimeActionSerializer,
 )
 
+from users.permissions import PagePermission, has_page_permission
 from users.views import user_has_module_permission
 
 class HasLeaveApprovalPermission(permissions.BasePermission):
@@ -28,17 +29,74 @@ class HasLeaveApprovalPermission(permissions.BasePermission):
         )
 
 
+class HasOvertimeApprovalPermission(permissions.BasePermission):
+    """
+    RBAC permission for Overtime applications approval/rejection.
+    Requires 'attendance:overtime:edit' (or 'attendance:leaves:edit' / parent module) or Superadmin.
+    """
+    def has_permission(self, request, view):
+        return (
+            has_page_permission(request.user, 'attendance:overtime', 'edit')
+            or has_page_permission(request.user, 'attendance:leaves', 'edit')
+        )
+
+
+class CanWithdrawLeave(permissions.BasePermission):
+    """
+    Allows applicant to withdraw their own pending leave/OB application,
+    or users with 'attendance:leaves:edit'.
+    """
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated)
+
+    def has_object_permission(self, request, view, obj):
+        if has_page_permission(request.user, 'attendance:leaves', 'edit'):
+            return True
+        person = getattr(request.user, 'person', None)
+        return person is not None and obj.person_id == person.id
+
+
+class CanCancelOT(permissions.BasePermission):
+    """
+    Allows applicant to cancel their own pending overtime application,
+    or users with 'attendance:overtime:edit'.
+    """
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated)
+
+    def has_object_permission(self, request, view, obj):
+        if has_page_permission(request.user, 'attendance:overtime', 'edit'):
+            return True
+        person = getattr(request.user, 'person', None)
+        return person is not None and obj.person_id == person.id
+
+
 class LeaveOBViewSet(viewsets.ModelViewSet):
     """
     CRUD ViewSet for Leave & Official Business (OB) Applications (/api/leaves-ob/).
     """
     queryset = LeaveOBApplication.objects.filter(is_archived=False).select_related('person', 'reviewed_by')
     serializer_class = LeaveOBApplicationSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'attendance:leaves'
     pagination_class = None
+
+    def get_permissions(self):
+        if self.action in ['my_leaves', 'create', 'list', 'retrieve']:
+            return [permissions.IsAuthenticated()]
+        if self.action == 'withdraw':
+            return [permissions.IsAuthenticated(), CanWithdrawLeave()]
+        return super().get_permissions()
 
     def get_queryset(self):
         qs = super().get_queryset()
+        if self.action in ['list', 'retrieve', 'withdraw'] and not has_page_permission(
+            self.request.user, 'attendance:leaves', 'view'
+        ):
+            person = getattr(self.request.user, 'person', None)
+            if person is None:
+                return qs.none()
+            qs = qs.filter(person=person)
         status_val = self.request.query_params.get('status')
         if status_val and status_val.upper() != 'ALL':
             qs = qs.filter(status__iexact=status_val)
@@ -128,7 +186,7 @@ class LeaveOBViewSet(viewsets.ModelViewSet):
 
         return Response(LeaveOBApplicationSerializer(application).data)
 
-    @action(detail=True, methods=['post'], url_path='withdraw')
+    @action(detail=True, methods=['post'], url_path='withdraw', permission_classes=[permissions.IsAuthenticated, CanWithdrawLeave])
     def withdraw(self, request, pk=None):
         """
         Allows applicant to withdraw a pending application.
@@ -150,11 +208,26 @@ class OvertimeApplicationViewSet(viewsets.ModelViewSet):
     """
     queryset = OvertimeApplication.objects.filter(is_archived=False).select_related('person', 'reviewed_by')
     serializer_class = OvertimeApplicationSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'attendance:overtime'
     pagination_class = None
+
+    def get_permissions(self):
+        if self.action in ['my_overtime', 'create', 'list', 'retrieve']:
+            return [permissions.IsAuthenticated()]
+        if self.action == 'cancel':
+            return [permissions.IsAuthenticated(), CanCancelOT()]
+        return super().get_permissions()
 
     def get_queryset(self):
         qs = super().get_queryset()
+        if self.action in ['list', 'retrieve', 'cancel'] and not has_page_permission(
+            self.request.user, 'attendance:overtime', 'view'
+        ):
+            person = getattr(self.request.user, 'person', None)
+            if person is None:
+                return qs.none()
+            qs = qs.filter(person=person)
         status_val = self.request.query_params.get('status')
         if status_val and status_val.upper() != 'ALL':
             qs = qs.filter(status__iexact=status_val)
@@ -210,7 +283,7 @@ class OvertimeApplicationViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(records, many=True)
         return Response(serializer.data)
 
-    @action(detail=True, methods=['post'], url_path='action', permission_classes=[permissions.IsAuthenticated, HasLeaveApprovalPermission])
+    @action(detail=True, methods=['post'], url_path='action', permission_classes=[permissions.IsAuthenticated, HasOvertimeApprovalPermission])
     def process_action(self, request, pk=None):
         """
         HR Review / Approval / Rejection endpoint.
@@ -230,7 +303,7 @@ class OvertimeApplicationViewSet(viewsets.ModelViewSet):
 
         return Response(OvertimeApplicationSerializer(application).data)
 
-    @action(detail=True, methods=['post'], url_path='cancel')
+    @action(detail=True, methods=['post'], url_path='cancel', permission_classes=[permissions.IsAuthenticated, CanCancelOT])
     def cancel(self, request, pk=None):
         """
         Allows applicant to cancel a pending application.

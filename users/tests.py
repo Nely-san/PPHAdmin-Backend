@@ -215,6 +215,7 @@ class AdminPersonProfileWriteTests(TestCase):
             username='profiles_hr_admin',
             password='Password123!',
             role=self.hr_role,
+            is_active=True,
         )
         self.employee = User.objects.create_user(
             username='profiles_write_employee',
@@ -267,6 +268,7 @@ class AdminPersonProfileWriteTests(TestCase):
             username='profiles_no_edit_admin',
             password='Password123!',
             role=role,
+            is_active=True,
         )
         self.client.force_authenticate(user)
         response = self.client.patch(
@@ -2776,6 +2778,10 @@ class PermissionsMigrationPhase7Tests(TestCase):
         self.assertTrue(any('has no page_key; denying.' in log for log in cm.output))
 
     def test_valid_token_no_permission_denied(self):
+        perm_um_view, _ = PagePermission.objects.get_or_create(
+            code='user-management:view', defaults={'name': 'View User Management', 'module': 'SYSTEM'}
+        )
+        self.role_admin.permissions.add(perm_um_view)
         admin = User.objects.create_user(
             username='ph7_admin_no_audit', password='Password123!', role=self.role_admin, is_active=True
         )

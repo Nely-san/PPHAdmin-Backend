@@ -10,7 +10,8 @@ class LeavesOBTests(APITestCase):
     def setUp(self):
         self.role, _ = Role.objects.get_or_create(code='HR_ADMIN', defaults={'name': 'HR Admin'})
         perm, _ = PagePermission.objects.get_or_create(code='attendance:leaves', defaults={'name': 'Attendance Leaves', 'module': 'HR'})
-        self.role.permissions.add(perm)
+        perm_ot, _ = PagePermission.objects.get_or_create(code='attendance:overtime', defaults={'name': 'Attendance Overtime', 'module': 'HR'})
+        self.role.permissions.add(perm, perm_ot)
         self.user = User.objects.create_user(username='leave_approver', password='password123', role=self.role, is_active=True)
         self.client.force_authenticate(user=self.user)
 

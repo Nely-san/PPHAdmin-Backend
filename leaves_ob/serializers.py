@@ -2,6 +2,37 @@ from django.utils import timezone
 from rest_framework import serializers
 from leaves_ob.models import LeaveOBApplication, OvertimeApplication
 from users.models import Person
+from users.permissions import has_page_permission
+
+
+def _enforce_self_service_create(serializer_instance, attrs, perm_key, entity_label):
+    """
+    For callers without module edit permission, require a linked Person and restrict
+    new applications to self with status='PENDING'.
+    """
+    if serializer_instance.instance is not None:
+        return attrs
+    request = serializer_instance.context.get('request')
+    user = getattr(request, 'user', None) if request else None
+    if user and user.is_authenticated and not has_page_permission(user, perm_key, 'edit'):
+        actor_person = getattr(user, 'person', None)
+        if actor_person is None:
+            raise serializers.ValidationError({
+                'detail': f'No linked personnel record found to file {entity_label}.'
+            })
+        requested_person = attrs.get('person')
+        if requested_person is not None and requested_person.pk != actor_person.pk:
+            raise serializers.ValidationError({
+                'person': f'You can only file {entity_label} requests for yourself.'
+            })
+        requested_status = attrs.get('status')
+        if requested_status is not None and requested_status != 'PENDING':
+            raise serializers.ValidationError({
+                'status': 'You cannot set status directly; requests must start as PENDING.'
+            })
+        attrs['person'] = actor_person
+        attrs['status'] = 'PENDING'
+    return attrs
 
 class LeaveOBApplicationSerializer(serializers.ModelSerializer):
     person = serializers.PrimaryKeyRelatedField(queryset=Person.objects.all(), required=False)
@@ -31,6 +62,10 @@ class LeaveOBApplicationSerializer(serializers.ModelSerializer):
             'id', 'reviewed_by', 'reviewed_at', 'created_at', 'updated_at',
             'is_archived', 'archived_at', 'archived_by'
         ]
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        return _enforce_self_service_create(self, attrs, 'attendance:leaves', 'leave/OB')
 
     def create(self, validated_data):
         request = self.context.get('request')
@@ -110,6 +145,10 @@ class OvertimeApplicationSerializer(serializers.ModelSerializer):
             'id', 'reviewed_by', 'reviewed_at', 'created_at', 'updated_at',
             'is_archived', 'archived_at', 'archived_by'
         ]
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        return _enforce_self_service_create(self, attrs, 'attendance:overtime', 'overtime')
 
     def create(self, validated_data):
         request = self.context.get('request')

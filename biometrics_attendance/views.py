@@ -18,6 +18,7 @@ from biometrics_attendance.serializers import (
 )
 from biometrics_attendance.engine import process_biometric_import
 from users.models import Person
+from users.permissions import PagePermission, has_page_permission
 from users.views import user_has_module_permission
 
 class HasBiometricUploadPermission(permissions.BasePermission):
@@ -152,14 +153,41 @@ class BiometricImportViewSet(viewsets.ModelViewSet):
             'message': f"Latest biometric batch '{file_name}' deleted successfully."
         }, status=status.HTTP_200_OK)
 
+class HasFieldLogPermission(permissions.BasePermission):
+    """
+    Allows users with 'attendance:edit' OR employees logging a field punch for their own linked Person.
+    """
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if has_page_permission(user, 'attendance', 'edit'):
+            return True
+        person = getattr(user, 'person', None)
+        if person is None:
+            return False
+        req_person_id = request.data.get('person_id') or request.data.get('person')
+        if not req_person_id:
+            return False
+        return str(req_person_id) == str(person.id)
+
+
 class AttendanceRecordViewSet(viewsets.ModelViewSet):
     """
     ViewSet for Querying and Updating Daily Attendance Records (/api/attendance/).
     """
     queryset = AttendanceRecord.objects.filter(is_archived=False).select_related('person', 'batch')
     serializer_class = AttendanceRecordSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'attendance'
     pagination_class = None
+
+    def get_permissions(self):
+        if self.action == 'my_attendance':
+            return [permissions.IsAuthenticated()]
+        if self.action == 'field_log':
+            return [permissions.IsAuthenticated(), HasFieldLogPermission()]
+        return super().get_permissions()
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -412,12 +440,14 @@ class AbnormalClockingViewSet(viewsets.ModelViewSet):
 class AttendancePeriodViewSet(viewsets.ModelViewSet):
     queryset = AttendancePeriod.objects.filter(is_archived=False)
     serializer_class = AttendancePeriodSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'attendance'
     pagination_class = None
 
 
 class AttendanceSummaryViewSet(viewsets.ModelViewSet):
     queryset = AttendanceSummary.objects.filter(is_archived=False).select_related('period', 'person')
     serializer_class = AttendanceSummarySerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'attendance'
     pagination_class = None

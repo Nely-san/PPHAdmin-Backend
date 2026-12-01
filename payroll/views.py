@@ -13,6 +13,7 @@ from payroll.serializers import (
 )
 from payroll.engine import run_cutoff_payroll_batch, lock_cutoff_payroll
 from users.models import Person
+from users.permissions import PagePermission
 
 class PayrollRecordViewSet(viewsets.ModelViewSet):
     """
@@ -20,8 +21,14 @@ class PayrollRecordViewSet(viewsets.ModelViewSet):
     """
     queryset = PayrollRecord.objects.filter(is_archived=False).select_related('person').prefetch_related('items')
     serializer_class = PayrollRecordSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'payroll'
     pagination_class = None
+
+    def get_permissions(self):
+        if self.action in ['my_payslips', 'my_payslips_history']:
+            return [permissions.IsAuthenticated()]
+        return super().get_permissions()
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -123,7 +130,8 @@ class SalaryRateAdjustmentViewSet(viewsets.ModelViewSet):
     """
     queryset = SalaryRateAdjustment.objects.filter(is_archived=False).select_related('person', 'adjusted_by')
     serializer_class = SalaryRateAdjustmentSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'payroll'
     pagination_class = None
 
     def get_queryset(self):

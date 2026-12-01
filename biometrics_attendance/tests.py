@@ -11,7 +11,7 @@ from django.test import TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APITestCase
 from rest_framework import status
-from users.models import User, Role, Person
+from users.models import User, Role, Person, PagePermission
 from scheduling.models import Shift
 from biometrics_attendance.models import (
     BiometricEnrollment, BiometricImportBatch, AttendanceRecord, AbnormalClocking
@@ -21,7 +21,12 @@ from biometrics_attendance.engine import compute_daily_attendance, process_biome
 class BiometricsAttendanceTests(APITestCase):
     def setUp(self):
         self.role, _ = Role.objects.get_or_create(code='HR_ADMIN', defaults={'name': 'HR Admin'})
-        self.user = User.objects.create_user(username='hr_tester', password='password123', role=self.role)
+        for code in ('attendance', 'attendance:biometrics', 'attendance:exceptions', 'upload-biometrics'):
+            perm, _ = PagePermission.objects.get_or_create(
+                code=code, defaults={'name': code, 'module': 'HR'}
+            )
+            self.role.permissions.add(perm)
+        self.user = User.objects.create_user(username='hr_tester', password='password123', role=self.role, is_active=True)
         self.client.force_authenticate(user=self.user)
 
         self.shift = Shift.objects.create(

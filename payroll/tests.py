@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from rest_framework.test import APITestCase
 from rest_framework import status
-from users.models import User, Role, Person
+from users.models import User, Role, Person, PagePermission
 from biometrics_attendance.models import AttendanceRecord
 from payroll.models import PayrollRecord, PayrollItem, SalaryRateAdjustment
 from payroll.engine import calculate_person_cutoff_payroll
@@ -10,7 +10,12 @@ from payroll.engine import calculate_person_cutoff_payroll
 class PayrollTests(APITestCase):
     def setUp(self):
         self.role, _ = Role.objects.get_or_create(code='PAYROLL_ADMIN', defaults={'name': 'Payroll Admin'})
-        self.user = User.objects.create_user(username='payroll_tester', password='password123', role=self.role)
+        for code in ('payroll', 'employees:base-rates', 'attendance'):
+            perm, _ = PagePermission.objects.get_or_create(
+                code=code, defaults={'name': code, 'module': 'PAYROLL'}
+            )
+            self.role.permissions.add(perm)
+        self.user = User.objects.create_user(username='payroll_tester', password='password123', role=self.role, is_active=True)
         self.client.force_authenticate(user=self.user)
 
         self.daily_emp = Person.objects.create(
@@ -166,6 +171,10 @@ class PayrollTests(APITestCase):
             status='PENDING'
         )
         hr_role, _ = Role.objects.get_or_create(code='HR_ADMIN', defaults={'name': 'HR Admin'})
+        leave_perm, _ = PagePermission.objects.get_or_create(
+            code='attendance:leaves', defaults={'name': 'Attendance Leaves', 'module': 'HR'}
+        )
+        hr_role.permissions.add(leave_perm)
         self.user.role = hr_role
         self.user.save()
         res_approve = self.client.post(f'/api/leaves-ob/{app.id}/action/', {

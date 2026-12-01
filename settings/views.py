@@ -116,7 +116,8 @@ class ModuleAccessViewSet(viewsets.ModelViewSet):
     """
     queryset = ModuleAccess.objects.filter(is_archived=False).order_by('display_order', 'id')
     serializer_class = ModuleAccessSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, PagePermission]
+    page_key = 'system-settings'
     pagination_class = None
 
 
