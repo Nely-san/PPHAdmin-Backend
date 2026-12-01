@@ -1,3 +1,4 @@
+import logging
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
@@ -11,8 +12,11 @@ from users.models import (
     Notification,
     NotificationPreference,
 )
+from users.permissions import has_page_permission
 
 from settings.serializers import PagePermissionSerializer, RoleSerializer
+
+logger = logging.getLogger(__name__)
 
 
 class CharacterReferenceSelfServiceSerializer(serializers.ModelSerializer):
@@ -465,6 +469,13 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'approved_at', 'custom_permissions', 'page_codes', 'is_archived', 'created_at',
             'school_name', 'schoolName', 'biometrics', 'date_joined'
         ]
+        read_only_fields = [
+            'is_staff',
+            'approval_status',
+            'approved_by',
+            'approved_at',
+            'rejection_reason',
+        ]
 
     def get_person(self, obj):
         person = getattr(obj, 'person', None)
@@ -637,10 +648,126 @@ class UserProfileSerializer(serializers.ModelSerializer):
             ret['is_active'] = data['isActive']
         return ret
 
+    @staticmethod
+    def _actor_holds_page_code(actor, code):
+        if not isinstance(code, str) or not code:
+            return False
+        parts = code.rsplit(':', 1)
+        if len(parts) == 2 and parts[1] in ('view', 'add', 'edit', 'delete'):
+            return has_page_permission(actor, parts[0], parts[1])
+        return has_page_permission(actor, code, 'view')
+
+    def _resolve_incoming_role_code(self, attrs):
+        if 'role' in attrs and attrs['role'] is not None:
+            return getattr(attrs['role'], 'code', None)
+        if 'role_code' in attrs and attrs['role_code']:
+            return str(attrs['role_code']).strip()
+        initial = self.initial_data if isinstance(self.initial_data, dict) else {}
+        raw_role = initial.get('role_code') or initial.get('role')
+        if isinstance(raw_role, str) and raw_role.strip():
+            return raw_role.strip()
+        role_id = initial.get('role_id')
+        if role_id is not None:
+            role_obj = Role.objects.filter(pk=role_id).first()
+            return getattr(role_obj, 'code', None)
+        return None
+
     def validate(self, attrs):
+        initial = self.initial_data if isinstance(self.initial_data, dict) else {}
+        has_role_write = (
+            'role' in attrs
+            or 'role_code' in attrs
+            or any(k in initial for k in ('role', 'role_id', 'role_code'))
+        )
+        incoming_role_code = self._resolve_incoming_role_code(attrs) if has_role_write else None
+        instance_role_code = (
+            getattr(getattr(self.instance, 'role', None), 'code', None)
+            if self.instance is not None
+            else None
+        )
+
+        request = self.context.get('request')
+        actor = request.user if request else None
+        if actor is None:
+            logger.warning(
+                "UserProfileSerializer.validate called without request/actor context; skipping actor privilege guards."
+            )
+        else:
+            actor_role_code = getattr(getattr(actor, 'role', None), 'code', None)
+            actor_is_super_admin = bool(
+                getattr(actor, 'is_superuser', False) or actor_role_code == 'SUPER_ADMIN'
+            )
+
+            # 1. Block non-superuser from assigning SUPER_ADMIN
+            if (
+                has_role_write
+                and incoming_role_code
+                and incoming_role_code.upper() == 'SUPER_ADMIN'
+                and not actor_is_super_admin
+            ):
+                raise serializers.ValidationError({
+                    'role': 'Only SUPER_ADMIN users can assign the SUPER_ADMIN role.'
+                })
+
+            # 2. Block editing an existing SUPER_ADMIN unless actor is SUPER_ADMIN
+            if (
+                self.instance is not None
+                and instance_role_code == 'SUPER_ADMIN'
+                and not actor_is_super_admin
+            ):
+                raise serializers.ValidationError({
+                    'detail': 'Only SUPER_ADMIN users can modify SUPER_ADMIN accounts.'
+                })
+
+            # 2b. Block role changes unless actor is SUPER_ADMIN or has user-management:edit / roles-permissions:edit
+            if (
+                has_role_write
+                and not actor_is_super_admin
+                and not (
+                    has_page_permission(actor, 'user-management', 'edit')
+                    or has_page_permission(actor, 'roles-permissions', 'edit')
+                )
+            ):
+                raise serializers.ValidationError({
+                    'role': 'Only user-management or roles-permissions editors can assign or change user roles.'
+                })
+
+            # 3. Block privilege-field writes (page_codes, custom_permissions) unless actor has user-management:edit
+            has_perm_write = (
+                'page_codes' in attrs
+                or 'custom_permissions' in attrs
+                or any(k in initial for k in ('page_codes', 'custom_permissions', 'customPermissions'))
+            )
+            if has_perm_write and not has_page_permission(actor, 'user-management', 'edit'):
+                raise serializers.ValidationError({
+                    'detail': 'Only user-management editors can modify page_codes or custom_permissions.'
+                })
+
+            # 4. Block self-escalation beyond actor's own permissions
+            if (
+                'page_codes' in attrs
+                and self.instance is not None
+                and getattr(actor, 'pk', None) == self.instance.pk
+            ):
+                for code in (attrs.get('page_codes') or []):
+                    if not self._actor_holds_page_code(actor, code):
+                        raise serializers.ValidationError({
+                            'page_codes': f"You cannot grant yourself permission '{code}' because you do not hold it."
+                        })
+
+        # Single SUPER_ADMIN invariant (mirrors approve_user & User.clean)
+        if incoming_role_code and incoming_role_code.upper() == 'SUPER_ADMIN':
+            existing_sa = User.objects.filter(role__code='SUPER_ADMIN', is_archived=False)
+            if self.instance is not None:
+                existing_sa = existing_sa.exclude(pk=self.instance.pk)
+            if existing_sa.exists():
+                raise serializers.ValidationError({
+                    'detail': 'System policy strictly allows only one active Super Admin account.'
+                })
+
         # Prevent editing role or archiving the Super Admin account
-        if self.instance and self.instance.role and self.instance.role.code == 'SUPER_ADMIN':
-            if 'role' in attrs and attrs['role'].code != 'SUPER_ADMIN':
+        if instance_role_code == 'SUPER_ADMIN':
+            if 'role' in attrs and getattr(attrs['role'], 'code', None) != 'SUPER_ADMIN':
                 raise serializers.ValidationError({"role": "The Super Admin account cannot be changed to another role."})
             if 'role_code' in attrs and attrs['role_code'] != 'SUPER_ADMIN':
                 raise serializers.ValidationError({"role": "The Super Admin account cannot be changed to another role."})
