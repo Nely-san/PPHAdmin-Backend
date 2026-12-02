@@ -327,12 +327,16 @@ class PersonDetailSerializer(serializers.ModelSerializer):
     date_joined = serializers.DateTimeField(source='user.date_joined', read_only=True, default=None)
 
     biometric_id = serializers.CharField(read_only=True)
+    is_archived = serializers.BooleanField(read_only=True)
+    archived_at = serializers.DateTimeField(read_only=True)
+    archived_by = serializers.CharField(read_only=True)
     profile = PersonProfileReadOnlySerializer(source='profile_extension', read_only=True)
 
     class Meta:
         model = Person
         fields = [
             'id', 'user_id', 'username', 'approval_status', 'is_active',
+            'is_archived', 'archived_at', 'archived_by',
             'biometric_id', 'name', 'person_type', 'employment_mode', 
             'rate_type', 'base_rate', 'date_started', 'date_ended', 'status', 
             'school_name', 'coordinator_contact', 
@@ -343,6 +347,8 @@ class PersonDetailSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
+        ret['isArchived'] = bool(ret.get('is_archived'))
+        ret['archivedAt'] = ret.get('archived_at')
         ret['biometricId'] = ret.get('biometric_id')
         ret['personType'] = ret.get('person_type')
         ret['employmentMode'] = ret.get('employment_mode')

@@ -185,7 +185,13 @@ class UserViewSet(viewsets.ModelViewSet):
     pagination_class = None
 
     def get_queryset(self):
-        qs = User.objects.all()
+        qs = User.objects.select_related(
+            'role', 'approved_by', 'person', 'person__profile_extension'
+        ).prefetch_related(
+            'role__permissions',
+            'custom_permissions',
+            'person__profile_extension__character_references',
+        )
         # Detail actions do not restrict queryset by list filters
         if self.action and self.action not in ['list', 'pending_approvals']:
             return qs
@@ -480,7 +486,9 @@ class PersonViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         from django.db.models import Q
-        qs = Person.objects.all()
+        qs = Person.objects.select_related('user', 'profile_extension').prefetch_related(
+            'profile_extension__character_references'
+        )
         if self.action and self.action not in ['list']:
             return qs
 
