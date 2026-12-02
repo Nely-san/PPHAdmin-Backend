@@ -2921,6 +2921,44 @@ class PrASecurityHardeningTests(TestCase):
         res_admin = self.client.post('/api/attendance/reset/')
         self.assertEqual(res_admin.status_code, status.HTTP_200_OK)
 
+    def test_jwt_refresh_lifetime_and_endpoint_auth_consistency(self):
+        from django.conf import settings as django_settings
+        jwt_cfg = django_settings.SIMPLE_JWT
+        self.assertGreater(jwt_cfg['REFRESH_TOKEN_LIFETIME'], jwt_cfg['ACCESS_TOKEN_LIFETIME'])
+        self.assertFalse(jwt_cfg['BLACKLIST_AFTER_ROTATION'])
+
+        # Unauthenticated calls to protected endpoints all return 401
+        anon = APIClient()
+        for url in ('/api/auth/me/', '/api/roles/', '/api/shifts/', '/api/notifications/unread-count'):
+            self.assertEqual(anon.get(url).status_code, status.HTTP_401_UNAUTHORIZED, url)
+
+        user = User.objects.create_user(
+            username='jwt_refresh_user',
+            password='Password123!',
+            role=self.emp_role,
+            approval_status='APPROVED',
+            is_active=True,
+        )
+        login_res = anon.post(
+            '/api/auth/login/',
+            {'username': 'jwt_refresh_user', 'password': 'Password123!'},
+            format='json',
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_200_OK)
+        self.assertIn('refresh', login_res.data)
+
+        refresh_res = anon.post(
+            '/api/auth/token/refresh/',
+            {'refresh': login_res.data['refresh']},
+            format='json',
+        )
+        self.assertEqual(refresh_res.status_code, status.HTTP_200_OK)
+        new_access = refresh_res.data['access']
+
+        anon.credentials(HTTP_AUTHORIZATION=f'Bearer {new_access}')
+        self.assertEqual(anon.get('/api/auth/me/').status_code, status.HTTP_200_OK)
+        self.assertEqual(anon.get('/api/notifications/unread-count').status_code, status.HTTP_200_OK)
+
 
 
 

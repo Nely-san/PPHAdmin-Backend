@@ -947,7 +947,7 @@ def logout_view(request):
     Blacklists refresh token on logout if provided.
     """
     try:
-        refresh_token = request.data.get('refresh_token')
+        refresh_token = request.data.get('refresh_token') or request.data.get('refresh')
         if refresh_token:
             token = RefreshToken(refresh_token)
             token.blacklist()
