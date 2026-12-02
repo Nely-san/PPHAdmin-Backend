@@ -8,6 +8,11 @@
 # Icon must end with two \r
 Icon
 
+# Local DB dumps and backups — never track
+*.sql
+*.bak
+!reset_*.sql.example
+
 
 # Thumbnails
 ._*
