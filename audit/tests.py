@@ -2,6 +2,7 @@ import json
 from rest_framework.test import APITestCase
 from rest_framework import status
 from users.models import User, Role, PagePermission
+from scheduling.models import Shift
 from audit.models import AuditLog
 from audit.signals import record_audit_log
 
@@ -82,5 +83,23 @@ class AuditTests(APITestCase):
         custom_id = 'test-custom-req-id-12345'
         res2 = self.client.get('/api/audit-logs/', HTTP_X_REQUEST_ID=custom_id)
         self.assertEqual(res2.headers.get('X-Request-ID'), custom_id)
+
+    def test_shift_archive_creates_audit_log_entry(self):
+        """Shift soft-delete via archive() should produce an ARCHIVE AuditLog row."""
+        shift = Shift.objects.create(
+            code='AUDIT_TEST_SHIFT',
+            name='Audit Test Shift',
+            start_time='09:00',
+            end_time='18:00',
+        )
+        shift.archive(user_identifier='test_user')
+        self.assertTrue(
+            AuditLog.objects.filter(
+                table_name='shifts',
+                record_id=str(shift.id),
+                action='ARCHIVE',
+            ).exists()
+        )
+
 
 
